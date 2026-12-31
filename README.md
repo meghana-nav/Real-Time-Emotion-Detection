@@ -8,7 +8,7 @@
 </p>
 ## 🌐 Live Demo
 
-[🚀 Launch Real-Time Emotion Detection](https://real-time-emotion-detection-ddow7rxbvbkrd2qpcbpexd.streamlit.app/)
+[🚀 Launch Application](https://real-time-emotion-detection-mhur4xd6rxtzslrnk3haey.streamlit.app/)
 ### 🧠 An Intelligent Approach to Understanding Facial Expressions
 
 An AI-powered real-time facial emotion recognition system built using Python, OpenCV and DeepFace. The application analyzes live webcam feeds and classifies facial expressions using deep learning and computer vision techniques.
