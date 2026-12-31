@@ -1,33 +1,27 @@
 
-import cv2
+from pathlib import Path
+from urllib.request import urlretrieve
+import math
+
 import av
+import cv2
 import numpy as np
 import onnxruntime as ort
 import streamlit as st
 
-from pathlib import Path
-from urllib.request import urlretrieve
 from streamlit_webrtc import webrtc_streamer, WebRtcMode
 
 
-# ---------------------------------
 # PAGE CONFIGURATION
-# ---------------------------------
 
 st.set_page_config(
     page_title="Real-Time Emotion Detection",
-    page_icon="🎭",
+    page_icon="😊",
     layout="centered"
 )
 
-
-# ---------------------------------
-# CUSTOM STYLING
-# ---------------------------------
-
 st.markdown("""
 <style>
-
 .block-container {
     max-width: 850px;
     padding-top: 2rem;
@@ -36,105 +30,31 @@ st.markdown("""
 video {
     max-width: 550px !important;
     max-height: 420px !important;
-    object-fit: contain !important;
     border-radius: 12px;
-    display: block;
-    margin: auto;
 }
-
-h1, h3 {
-    text-align: center;
-}
-
 </style>
 """, unsafe_allow_html=True)
 
 
-# ---------------------------------
 # HEADER
-# ---------------------------------
 
-st.title("🎭 Real-Time Emotion Detection")
-
-st.markdown(
-    "<h3>AI-Powered Facial Expression Recognition</h3>",
-    unsafe_allow_html=True
-)
+st.title("😊 Real-Time Emotion Detection")
 
 st.write(
-    "An intelligent computer vision application "
-    "powered by the FER+ deep learning model."
+    "AI-powered facial expression recognition "
+    "using computer vision and deep learning."
 )
 
-st.divider()
 
-
-# ---------------------------------
 # MODEL CONFIGURATION
-# ---------------------------------
+
+MODEL_PATH = Path("emotion-ferplus-8.onnx")
 
 MODEL_URL = (
     "https://huggingface.co/onnxmodelzoo/"
     "emotion-ferplus-8/resolve/main/"
     "emotion-ferplus-8.onnx"
 )
-
-MODEL_PATH = Path("emotion-ferplus-8.onnx")
-
-
-# ---------------------------------
-# LOAD FER+ MODEL
-# ---------------------------------
-
-@st.cache_resource
-def load_model():
-
-    if not MODEL_PATH.exists():
-
-        temp_path = MODEL_PATH.with_suffix(".tmp")
-
-        urlretrieve(
-            MODEL_URL,
-            str(temp_path)
-        )
-
-        temp_path.replace(MODEL_PATH)
-
-    options = ort.SessionOptions()
-
-    options.intra_op_num_threads = 2
-    options.inter_op_num_threads = 1
-
-    session = ort.InferenceSession(
-        str(MODEL_PATH),
-        sess_options=options,
-        providers=["CPUExecutionProvider"]
-    )
-
-    return session
-
-
-try:
-
-    with st.spinner("Loading FER+ AI model..."):
-
-        model = load_model()
-
-except Exception as error:
-
-    st.error(
-        "Unable to load the emotion recognition model."
-    )
-
-    st.exception(error)
-
-    st.stop()
-
-
-# ---------------------------------
-# EMOTION LABELS
-# Correct FER+ output order
-# ---------------------------------
 
 EMOTIONS = [
     "Neutral",
@@ -148,20 +68,46 @@ EMOTIONS = [
 ]
 
 COLORS = {
-    "Neutral": (0, 255, 0),
+    "Neutral": (200, 200, 200),
     "Happy": (0, 255, 0),
     "Surprise": (0, 255, 255),
-    "Sad": (255, 150, 0),
+    "Sad": (255, 100, 0),
     "Angry": (0, 0, 255),
-    "Disgust": (0, 165, 255),
+    "Disgust": (0, 150, 100),
     "Fear": (255, 0, 255),
-    "Contempt": (255, 200, 100)
+    "Contempt": (180, 100, 255)
 }
 
 
-# ---------------------------------
-# VIDEO PROCESSOR
-# ---------------------------------
+# LOAD MODEL
+
+@st.cache_resource
+def load_model():
+
+    if not MODEL_PATH.exists():
+
+        temp_path = MODEL_PATH.with_suffix(".tmp")
+
+        urlretrieve(MODEL_URL, str(temp_path))
+
+        temp_path.replace(MODEL_PATH)
+
+    options = ort.SessionOptions()
+
+    options.intra_op_num_threads = 2
+    options.inter_op_num_threads = 1
+
+    return ort.InferenceSession(
+        str(MODEL_PATH),
+        sess_options=options,
+        providers=["CPUExecutionProvider"]
+    )
+
+
+model = load_model()
+
+
+# EMOTION PROCESSOR
 
 class EmotionProcessor:
 
@@ -178,10 +124,112 @@ class EmotionProcessor:
             "haarcascade_frontalface_default.xml"
         )
 
+        self.eye_detector = cv2.CascadeClassifier(
+            cv2.data.haarcascades +
+            "haarcascade_eye_tree_eyeglasses.xml"
+        )
+
+        self.clahe = cv2.createCLAHE(
+            clipLimit=2.0,
+            tileGridSize=(8, 8)
+        )
+
+
+    # FACE ALIGNMENT
+
+    def align_face(self, face):
+
+        height, width = face.shape
+
+        upper_face = face[:int(height * 0.60), :]
+
+        enhanced = self.clahe.apply(upper_face)
+
+        eyes = self.eye_detector.detectMultiScale(
+            enhanced,
+            scaleFactor=1.1,
+            minNeighbors=5,
+            minSize=(12, 12)
+        )
+
+        if len(eyes) < 2:
+            return face
+
+        centers = []
+
+        for ex, ey, ew, eh in eyes:
+
+            centers.append((
+                ex + ew / 2,
+                ey + eh / 2
+            ))
+
+        left_candidates = [
+            p for p in centers
+            if p[0] < width / 2
+        ]
+
+        right_candidates = [
+            p for p in centers
+            if p[0] >= width / 2
+        ]
+
+        if not left_candidates or not right_candidates:
+            return face
+
+        left_eye = min(
+            left_candidates,
+            key=lambda p: p[1]
+        )
+
+        right_eye = min(
+            right_candidates,
+            key=lambda p: p[1]
+        )
+
+        dx = right_eye[0] - left_eye[0]
+        dy = right_eye[1] - left_eye[1]
+
+        if dx < width * 0.25:
+            return face
+
+        angle = math.degrees(
+            math.atan2(dy, dx)
+        )
+
+        if abs(angle) > 25:
+            return face
+
+        center = (
+            width / 2,
+            height / 2
+        )
+
+        matrix = cv2.getRotationMatrix2D(
+            center,
+            angle,
+            1.0
+        )
+
+        aligned = cv2.warpAffine(
+            face,
+            matrix,
+            (width, height),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE
+        )
+
+        return aligned
+
+
+    # EMOTION PREDICTION
 
     def predict_emotion(self, face):
 
-        # Resize to FER+ input dimensions
+        if face.size == 0:
+            return "Neutral"
+
+        face = self.align_face(face)
 
         face = cv2.resize(
             face,
@@ -189,173 +237,137 @@ class EmotionProcessor:
             interpolation=cv2.INTER_AREA
         )
 
-        # FER+ expects grayscale float32 input
-        # using the original pixel intensity range
-
         face = face.astype(np.float32)
 
-        face = face.reshape(
-            1, 1, 64, 64
-        )
+        face = face.reshape(1, 1, 64, 64)
 
-        # Run ONNX model inference
-
-        outputs = self.model.run(
+        predictions = self.model.run(
             None,
             {self.input_name: face}
-        )
-
-        scores = outputs[0].reshape(-1)
+        )[0]
 
         emotion_index = int(
-            np.argmax(scores)
+            np.argmax(predictions)
         )
 
         return EMOTIONS[emotion_index]
 
 
+    # PROCESS VIDEO FRAME
+
     def recv(self, frame):
 
-        img = frame.to_ndarray(
+        image = frame.to_ndarray(
             format="bgr24"
         )
 
-        # Maintain a compact video resolution
-
-        height, width = img.shape[:2]
+        height, width = image.shape[:2]
 
         if width > 640:
 
             scale = 640 / width
 
-            img = cv2.resize(
-                img,
+            image = cv2.resize(
+                image,
                 (640, int(height * scale))
             )
 
-        # Mirror webcam display
-
-        img = cv2.flip(img, 1)
-
-        # Convert to grayscale
+        image = cv2.flip(image, 1)
 
         gray = cv2.cvtColor(
-            img,
+            image,
             cv2.COLOR_BGR2GRAY
         )
 
-        # Enhance contrast for face detection only
-
-        detection_gray = cv2.equalizeHist(gray)
-
-        # Detect faces
+        enhanced_gray = self.clahe.apply(gray)
 
         faces = self.face_detector.detectMultiScale(
-            detection_gray,
+            enhanced_gray,
             scaleFactor=1.1,
             minNeighbors=5,
             minSize=(60, 60)
         )
 
+        frame_height, frame_width = gray.shape
 
-        # ---------------------------------
-        # EXPRESSION CLASSIFICATION
-        # ---------------------------------
+        for x, y, w, h in faces:
 
-        for (x, y, w, h) in faces:
+            # Add padding around face
 
-            # Extract original grayscale face
+            padding_x = int(w * 0.12)
+            padding_y = int(h * 0.12)
 
-            face = gray[
-                y:y + h,
-                x:x + w
-            ]
+            x1 = max(0, x - padding_x)
+            y1 = max(0, y - padding_y)
 
-            if face.size == 0:
-                continue
+            x2 = min(
+                frame_width,
+                x + w + padding_x
+            )
 
-            try:
+            y2 = min(
+                frame_height,
+                y + h + padding_y
+            )
 
-                emotion = self.predict_emotion(
-                    face
-                )
+            face = gray[y1:y2, x1:x2]
 
-            except Exception:
-
-                emotion = "Unavailable"
+            emotion = self.predict_emotion(face)
 
             color = COLORS.get(
                 emotion,
                 (0, 255, 0)
             )
 
-            # Draw face bounding box
+            # Draw bounding box
 
             cv2.rectangle(
-                img,
+                image,
                 (x, y),
                 (x + w, y + h),
                 color,
                 2
             )
 
-            # Display expression name only
+            # Draw emotion label
 
             cv2.putText(
-                img,
+                image,
                 emotion,
-                (x, max(30, y - 12)),
+                (x, max(25, y - 10)),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.85,
+                0.8,
                 color,
                 2,
                 cv2.LINE_AA
             )
 
-
-        # No face detected
-
         if len(faces) == 0:
 
             cv2.putText(
-                img,
+                image,
                 "Detecting face...",
                 (15, 30),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.65,
-                (0, 255, 255),
+                0.7,
+                (255, 255, 255),
                 2
             )
 
         return av.VideoFrame.from_ndarray(
-            img,
+            image,
             format="bgr24"
         )
 
 
-# ---------------------------------
-# LIVE WEBCAM
-# ---------------------------------
-
-st.header("🎥 Live Emotion Detection")
-
-st.info(
-    "Click START and allow camera access "
-    "to begin facial expression recognition."
-)
+# WEBCAM
 
 webrtc_streamer(
-    key="ferplus-emotion-detection",
+    key="emotion-detection",
     mode=WebRtcMode.SENDRECV,
+
     video_processor_factory=EmotionProcessor,
-    media_stream_constraints={
-        "video": {
-            "width": {"ideal": 640},
-            "height": {"ideal": 480},
-            "frameRate": {"ideal": 15}
-        },
-        "audio": False
-    },
+
     rtc_configuration={
         "iceServers": [
             {
@@ -365,46 +377,43 @@ webrtc_streamer(
             }
         ]
     },
+
+    media_stream_constraints={
+        "video": {
+            "width": {"ideal": 640},
+            "height": {"ideal": 480},
+            "frameRate": {"ideal": 15}
+        },
+        "audio": False
+    },
+
     async_processing=True
+)
+
+
+# SUPPORTED EXPRESSIONS
+
+st.markdown("### Supported Expressions")
+
+st.write(
+    "😐 Neutral · 😊 Happy · 😲 Surprise · "
+    "😢 Sad · 😠 Angry · 🤢 Disgust · "
+    "😨 Fear · 😏 Contempt"
 )
 
 st.divider()
 
-
-# ---------------------------------
-# SUPPORTED EXPRESSIONS
-# ---------------------------------
-
-st.header("🧠 Supported Expressions")
-
-col1, col2, col3, col4 = st.columns(4)
-
-col1.write("😊 Happy")
-col1.write("😨 Fear")
-
-col2.write("😢 Sad")
-col2.write("🤢 Disgust")
-
-col3.write("😠 Angry")
-col3.write("😐 Neutral")
-
-col4.write("😲 Surprise")
-col4.write("😒 Contempt")
-
-st.divider()
-
-
-# ---------------------------------
-# ABOUT THE PROJECT
-# ---------------------------------
-
-st.header("📌 About the Project")
+st.markdown("### About")
 
 st.write(
-    "Real-Time Emotion Detection is an AI-powered "
-    "facial expression recognition system developed "
-    "using Python, OpenCV, FER+, ONNX Runtime "
-    "and Streamlit."
+    "This application uses the FER+ deep learning "
+    "model, OpenCV and ONNX Runtime to recognize "
+    "facial expressions in real time."
+)
+
+st.caption(
+    "Predictions represent visible facial expressions "
+    "and may not reflect a person's actual emotions."
 )
 
 st.warning(
