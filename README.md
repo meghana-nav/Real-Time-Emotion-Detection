@@ -6,7 +6,9 @@
   <img src="https://img.shields.io/badge/DeepFace-FF6F00?style=for-the-badge" />
   <img src="https://img.shields.io/badge/AI-Computer%20Vision-green?style=for-the-badge" />
 </p>
+## 🌐 Live Demo
 
+[🚀 Launch Real-Time Emotion Detection](https://real-time-emotion-detection-ddow7rxbvbkrd2qpcbpexd.streamlit.app/)
 ### 🧠 An Intelligent Approach to Understanding Facial Expressions
 
 An AI-powered real-time facial emotion recognition system built using Python, OpenCV and DeepFace. The application analyzes live webcam feeds and classifies facial expressions using deep learning and computer vision techniques.
