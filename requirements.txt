@@ -6,3 +6,5 @@ numpy==1.26.4
 protobuf==4.25.8
 av
 onnxruntime
+pandas
+plotly
