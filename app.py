@@ -4,7 +4,10 @@ import numpy as np
 import streamlit as st
 import mediapipe as mp
 import onnxruntime as ort
+import pandas as pd
+import plotly.express as px
 
+from threading import Lock
 from pathlib import Path
 from urllib.request import urlretrieve
 from streamlit_webrtc import webrtc_streamer, WebRtcMode
@@ -12,7 +15,9 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
 
+# ---------------------------------
 # PAGE CONFIGURATION
+# ---------------------------------
 
 st.set_page_config(
     page_title="Real-Time Emotion Detection",
@@ -23,11 +28,16 @@ st.set_page_config(
 st.markdown("""
 <style>
 .block-container {
-    max-width: 750px;
+    max-width: 850px;
     padding-top: 2rem;
 }
 video {
     max-width: 550px !important;
+    border-radius: 12px;
+}
+[data-testid="stMetric"] {
+    border: 1px solid rgba(128,128,128,0.25);
+    padding: 15px;
     border-radius: 12px;
 }
 </style>
@@ -36,11 +46,14 @@ video {
 st.title("😊 Real-Time Emotion Detection")
 
 st.write(
-    "AI-powered real-time facial expression recognition."
+    "AI-powered facial expression recognition "
+    "and analytics platform."
 )
 
 
+# ---------------------------------
 # MODEL CONFIGURATION
+# ---------------------------------
 
 MODEL_DIR = Path(__file__).resolve().parent / "models"
 MODEL_DIR.mkdir(exist_ok=True)
@@ -72,6 +85,18 @@ EMOTIONS = [
     "Contempt"
 ]
 
+SUPPORTED_EMOTIONS = EMOTIONS[:7]
+
+EMOJIS = {
+    "Neutral": "😐",
+    "Happy": "😊",
+    "Sad": "😢",
+    "Angry": "😠",
+    "Surprise": "😲",
+    "Fear": "😨",
+    "Disgust": "🤢"
+}
+
 COLORS = {
     "Neutral": (200, 200, 200),
     "Happy": (0, 255, 0),
@@ -82,8 +107,113 @@ COLORS = {
     "Disgust": (0, 150, 100)
 }
 
+CHART_COLORS = {
+    "Neutral": "#94A3B8",
+    "Happy": "#22C55E",
+    "Sad": "#3B82F6",
+    "Angry": "#EF4444",
+    "Surprise": "#EAB308",
+    "Fear": "#A855F7",
+    "Disgust": "#14B8A6"
+}
 
+
+# ---------------------------------
+# ANALYTICS MANAGER
+# ---------------------------------
+
+class AnalyticsManager:
+
+    def __init__(self):
+
+        self.lock = Lock()
+
+        self.counts = {
+            emotion: 0
+            for emotion in SUPPORTED_EMOTIONS
+        }
+
+        self.transitions = 0
+        self.previous_emotion = None
+
+    def record(self, emotion):
+
+        with self.lock:
+
+            if emotion not in self.counts:
+                return
+
+            self.counts[emotion] += 1
+
+            if (
+                self.previous_emotion is not None
+                and self.previous_emotion != emotion
+            ):
+                self.transitions += 1
+
+            self.previous_emotion = emotion
+
+    def clear_previous(self):
+
+        with self.lock:
+            self.previous_emotion = None
+
+    def get_statistics(self):
+
+        with self.lock:
+
+            counts = self.counts.copy()
+
+            total = sum(counts.values())
+
+            dominant = (
+                max(counts, key=counts.get)
+                if total > 0
+                else None
+            )
+
+            unique = sum(
+                count > 0
+                for count in counts.values()
+            )
+
+            return {
+                "counts": counts,
+                "total": total,
+                "dominant": dominant,
+                "unique": unique,
+                "transitions": self.transitions
+            }
+
+    def reset(self):
+
+        with self.lock:
+
+            self.counts = {
+                emotion: 0
+                for emotion in SUPPORTED_EMOTIONS
+            }
+
+            self.transitions = 0
+            self.previous_emotion = None
+
+
+# ---------------------------------
+# SESSION STATE
+# ---------------------------------
+
+if "analytics_manager" not in st.session_state:
+
+    st.session_state.analytics_manager = (
+        AnalyticsManager()
+    )
+
+analytics = st.session_state.analytics_manager
+
+
+# ---------------------------------
 # DOWNLOAD MODELS
+# ---------------------------------
 
 def download_model(url, path):
 
@@ -131,11 +261,17 @@ except Exception as e:
     st.stop()
 
 
+# ---------------------------------
 # VIDEO PROCESSOR
+# ---------------------------------
 
 class EmotionProcessor:
 
-    def __init__(self):
+    def __init__(self, analytics_manager):
+
+        self.analytics = analytics_manager
+
+        self.analytics.clear_previous()
 
         self.model = fer_model
 
@@ -161,7 +297,9 @@ class EmotionProcessor:
         )
 
 
+    # ---------------------------------
     # FER+ PREDICTION
+    # ---------------------------------
 
     def predict_fer(self, face):
 
@@ -183,14 +321,16 @@ class EmotionProcessor:
 
         scores = np.asarray(output).reshape(-1).copy()
 
-        # Exclude Contempt from predictions
+        # Exclude Contempt
 
         scores[7] = -np.inf
 
         return EMOTIONS[int(np.argmax(scores))]
 
 
+    # ---------------------------------
     # FACIAL EXPRESSION RULES
+    # ---------------------------------
 
     def detect_expression(self, blendshapes, prediction):
 
@@ -300,8 +440,6 @@ class EmotionProcessor:
 
 
         # SAD
-        # Downward mouth corners or inward lips
-        # combined with raised inner eyebrows.
 
         if (
             smile < 0.25
@@ -371,12 +509,14 @@ class EmotionProcessor:
             return "Sad"
 
 
-        # USE FER+ WHEN RULES DO NOT MATCH
+        # FER+ FALLBACK
 
         return prediction
 
 
+    # ---------------------------------
     # PROCESS WEBCAM FRAMES
+    # ---------------------------------
 
     def recv(self, frame):
 
@@ -411,7 +551,6 @@ class EmotionProcessor:
 
         result = self.landmarker.detect(mp_image)
 
-
         if result.face_landmarks:
 
             landmarks = result.face_landmarks[0]
@@ -443,7 +582,6 @@ class EmotionProcessor:
 
             face = image[y1:y2, x1:x2]
 
-
             if face.size > 0:
 
                 prediction = self.predict_fer(face)
@@ -456,6 +594,10 @@ class EmotionProcessor:
                         result.face_blendshapes[0],
                         prediction
                     )
+
+                # RECORD ANALYTICS
+
+                self.analytics.record(emotion)
 
                 color = COLORS.get(
                     emotion,
@@ -481,7 +623,13 @@ class EmotionProcessor:
                     cv2.LINE_AA
                 )
 
+            else:
+
+                self.analytics.clear_previous()
+
         else:
+
+            self.analytics.clear_previous()
 
             cv2.putText(
                 image,
@@ -499,54 +647,379 @@ class EmotionProcessor:
         )
 
 
-# WEBCAM
+# ---------------------------------
+# APPLICATION TABS
+# ---------------------------------
 
-webrtc_streamer(
-    key="hybrid-emotion-detection",
-    mode=WebRtcMode.SENDRECV,
+live_tab, dashboard_tab = st.tabs([
+    "📷 Live Detection",
+    "📊 Analytics Dashboard"
+])
 
-    video_processor_factory=EmotionProcessor,
 
-    rtc_configuration={
-        "iceServers": [
-            {
-                "urls": [
-                    "stun:stun.l.google.com:19302"
-                ]
-            }
-        ]
-    },
+# ---------------------------------
+# LIVE DETECTION TAB
+# ---------------------------------
 
-    media_stream_constraints={
-        "video": {
-            "width": {"ideal": 640},
-            "height": {"ideal": 480},
-            "frameRate": {"ideal": 15}
+with live_tab:
+
+    st.subheader("Live Facial Expression Detection")
+
+    st.write(
+        "Start your webcam to detect facial "
+        "expressions in real time."
+    )
+
+    webrtc_streamer(
+        key="hybrid-emotion-detection",
+
+        mode=WebRtcMode.SENDRECV,
+
+        video_processor_factory=lambda: (
+            EmotionProcessor(analytics)
+        ),
+
+        rtc_configuration={
+            "iceServers": [
+                {
+                    "urls": [
+                        "stun:stun.l.google.com:19302"
+                    ]
+                }
+            ]
         },
-        "audio": False
-    },
 
-    async_processing=True
-)
+        media_stream_constraints={
+            "video": {
+                "width": {"ideal": 640},
+                "height": {"ideal": 480},
+                "frameRate": {"ideal": 15}
+            },
+            "audio": False
+        },
+
+        async_processing=False
+    )
+
+    st.divider()
+
+    st.subheader("Supported Expressions")
+
+    st.markdown("""
+    😐 Neutral · 😊 Happy · 😢 Sad · 😠 Angry
+
+    😲 Surprise · 😨 Fear · 🤢 Disgust
+    """)
+
+    st.info(
+        "Expression predictions are automatically "
+        "recorded in the Analytics Dashboard."
+    )
 
 
-# SUPPORTED EXPRESSIONS
+# ---------------------------------
+# ANALYTICS DASHBOARD TAB
+# ---------------------------------
 
-st.divider()
+with dashboard_tab:
 
-st.subheader("Supported Expressions")
+    st.subheader("📊 Expression Analytics Dashboard")
 
-st.markdown("""
-😐 Neutral · 😊 Happy · 😢 Sad · 😠 Angry
+    st.write(
+        "Explore and analyze the facial expressions "
+        "detected during your webcam session."
+    )
 
-😲 Surprise · 😨 Fear · 🤢 Disgust
-""")
+    refresh_col, reset_col = st.columns(2)
+
+    with refresh_col:
+
+        st.button(
+            "🔄 Refresh Analytics",
+            use_container_width=True
+        )
+
+    with reset_col:
+
+        if st.button(
+            "🗑️ Reset Analytics",
+            use_container_width=True
+        ):
+
+            analytics.reset()
+
+            st.success("Analytics reset successfully.")
+
+
+    # GET STATISTICS
+
+    stats = analytics.get_statistics()
+
+    counts = stats["counts"]
+
+    total = stats["total"]
+
+    dominant = stats["dominant"]
+
+    unique = stats["unique"]
+
+    transitions = stats["transitions"]
+
+
+    # ---------------------------------
+    # DASHBOARD METRICS
+    # ---------------------------------
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+
+        st.metric(
+            "Total Predictions",
+            f"{total:,}"
+        )
+
+    with col2:
+
+        dominant_label = (
+            f"{EMOJIS[dominant]} {dominant}"
+            if dominant
+            else "Not detected"
+        )
+
+        st.metric(
+            "Dominant Expression",
+            dominant_label
+        )
+
+    col3, col4 = st.columns(2)
+
+    with col3:
+
+        st.metric(
+            "Unique Expressions",
+            f"{unique}/7"
+        )
+
+    with col4:
+
+        st.metric(
+            "Expression Changes",
+            transitions
+        )
+
+    st.divider()
+
+
+    # ---------------------------------
+    # EMPTY DASHBOARD
+    # ---------------------------------
+
+    if total == 0:
+
+        st.info(
+            "No expression data available yet. "
+            "Start the webcam in Live Detection, "
+            "then refresh the dashboard."
+        )
+
+    else:
+
+        # CREATE DATAFRAME
+
+        df = pd.DataFrame({
+            "Expression": list(counts.keys()),
+            "Count": list(counts.values())
+        })
+
+        df = df.sort_values(
+            by="Count",
+            ascending=False
+        ).reset_index(drop=True)
+
+        active_df = df[df["Count"] > 0]
+
+
+        # ---------------------------------
+        # PIE CHART
+        # ---------------------------------
+
+        st.subheader("Expression Distribution")
+
+        pie_chart = px.pie(
+            active_df,
+            names="Expression",
+            values="Count",
+            color="Expression",
+            color_discrete_map=CHART_COLORS,
+            hole=0.45
+        )
+
+        pie_chart.update_traces(
+            textinfo="label+value",
+            hovertemplate=(
+                "%{label}<br>"
+                "Predictions: %{value}"
+                "<extra></extra>"
+            )
+        )
+
+        pie_chart.update_layout(
+            showlegend=True,
+            height=380,
+            margin=dict(
+                l=10,
+                r=10,
+                t=20,
+                b=20
+            )
+        )
+
+        st.plotly_chart(
+            pie_chart,
+            use_container_width=True
+        )
+
+
+        # ---------------------------------
+        # BAR CHART
+        # ---------------------------------
+
+        st.subheader("Expression Frequency")
+
+        bar_chart = px.bar(
+            df,
+            x="Expression",
+            y="Count",
+            color="Expression",
+            color_discrete_map=CHART_COLORS,
+            text="Count"
+        )
+
+        bar_chart.update_traces(
+            textposition="outside",
+            cliponaxis=False
+        )
+
+        bar_chart.update_layout(
+            showlegend=False,
+            height=380,
+            xaxis_title="Facial Expression",
+            yaxis_title="Number of Predictions",
+            margin=dict(
+                l=10,
+                r=10,
+                t=30,
+                b=20
+            )
+        )
+
+        st.plotly_chart(
+            bar_chart,
+            use_container_width=True
+        )
+
+        st.divider()
+
+
+        # ---------------------------------
+        # EXPRESSION BREAKDOWN
+        # ---------------------------------
+
+        st.subheader("Detailed Expression Statistics")
+
+        display_df = df.copy()
+
+        display_df["Expression"] = (
+            display_df["Expression"].apply(
+                lambda emotion:
+                f"{EMOJIS[emotion]} {emotion}"
+            )
+        )
+
+        st.dataframe(
+            display_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+
+        # ---------------------------------
+        # ANALYSIS INSIGHTS
+        # ---------------------------------
+
+        st.subheader("Analysis Insights")
+
+        st.success(
+            f"{EMOJIS[dominant]} {dominant} "
+            "was the most frequently detected "
+            "facial expression."
+        )
+
+        st.write(
+            f"**Total predictions:** {total:,}"
+        )
+
+        st.write(
+            f"**Expressions detected:** {unique} out of 7"
+        )
+
+        st.write(
+            f"**Expression changes:** {transitions}"
+        )
+
+        st.divider()
+
+
+        # ---------------------------------
+        # DOWNLOAD REPORT
+        # ---------------------------------
+
+        st.subheader("📥 Export Analysis")
+
+        st.write(
+            "Download your expression analysis "
+            "for further review."
+        )
+
+        report_df = df.copy()
+
+        report_df["Total Predictions"] = total
+
+        report_df["Dominant Expression"] = dominant
+
+        report_df["Unique Expressions"] = unique
+
+        report_df["Expression Changes"] = transitions
+
+        csv_data = report_df.to_csv(
+            index=False
+        ).encode("utf-8")
+
+        st.download_button(
+            label="📥 Download CSV Report",
+            data=csv_data,
+            file_name="expression_analysis.csv",
+            mime="text/csv",
+            use_container_width=True
+        )
+
+    st.caption(
+        "Statistics represent model predictions "
+        "from processed video frames. Expression "
+        "changes may include classification fluctuations."
+    )
+
+
+# ---------------------------------
+# FOOTER
+# ---------------------------------
 
 st.divider()
 
 st.caption(
     "Powered by Python, MediaPipe, OpenCV, "
-    "ONNX Runtime and Streamlit."
+    "ONNX Runtime, Pandas, Plotly and Streamlit."
 )
 
 st.caption(
