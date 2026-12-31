@@ -5,11 +5,9 @@ os.environ["TF_USE_LEGACY_KERAS"] = "1"
 
 import av
 import cv2
-import numpy as np
 import streamlit as st
 
 from deepface import DeepFace
-from collections import deque
 from streamlit_webrtc import webrtc_streamer, WebRtcMode
 
 
@@ -37,8 +35,8 @@ st.markdown("""
 }
 
 video {
-    max-width: 600px !important;
-    max-height: 450px !important;
+    max-width: 550px !important;
+    max-height: 420px !important;
     object-fit: contain !important;
     border-radius: 12px;
     display: block;
@@ -65,48 +63,16 @@ st.markdown(
 )
 
 st.write(
-    "Explore facial expression recognition using "
-    "Artificial Intelligence, Deep Learning and "
-    "Computer Vision."
+    "An intelligent computer vision application "
+    "that recognizes facial expressions in real time."
 )
 
 st.divider()
 
 
 # ---------------------------------
-# DETECTION SETTINGS
+# EMOTION COLORS
 # ---------------------------------
-
-detector = st.sidebar.selectbox(
-    "Face Detection Model",
-    ["opencv", "retinaface"],
-    index=0
-)
-
-enhance_lighting = st.sidebar.checkbox(
-    "Enhance image lighting",
-    value=True
-)
-
-st.sidebar.info(
-    "OpenCV is faster. RetinaFace may improve "
-    "face detection but requires more resources."
-)
-
-
-# ---------------------------------
-# EMOTION CATEGORIES
-# ---------------------------------
-
-EMOTIONS = [
-    "angry",
-    "disgust",
-    "fear",
-    "happy",
-    "sad",
-    "surprise",
-    "neutral"
-]
 
 COLORS = {
     "happy": (0, 255, 0),
@@ -115,7 +81,7 @@ COLORS = {
     "surprise": (0, 255, 255),
     "fear": (255, 0, 255),
     "disgust": (0, 165, 255),
-    "neutral": (220, 220, 220)
+    "neutral": (0, 255, 0)
 }
 
 
@@ -128,43 +94,8 @@ class EmotionProcessor:
     def __init__(self):
 
         self.frame_count = 0
+        self.results = []
 
-        self.region = None
-
-        self.history = deque(maxlen=3)
-
-        self.scores = {}
-
-        self.emotion = None
-
-        self.confidence = 0
-
-        self.detector = detector
-
-        self.enhance_lighting = enhance_lighting
-
-    def improve_lighting(self, img):
-
-        lab = cv2.cvtColor(
-            img,
-            cv2.COLOR_BGR2LAB
-        )
-
-        l, a, b = cv2.split(lab)
-
-        clahe = cv2.createCLAHE(
-            clipLimit=2.0,
-            tileGridSize=(8, 8)
-        )
-
-        l = clahe.apply(l)
-
-        enhanced = cv2.merge((l, a, b))
-
-        return cv2.cvtColor(
-            enhanced,
-            cv2.COLOR_LAB2BGR
-        )
 
     def recv(self, frame):
 
@@ -186,88 +117,58 @@ class EmotionProcessor:
 
         self.frame_count += 1
 
-        # Analyze every 10th processed frame
-        if self.frame_count % 10 == 0:
+
+        # ---------------------------------
+        # FACIAL EXPRESSION ANALYSIS
+        # ---------------------------------
+
+        # Analyze the first frame and every
+        # fifth processed frame afterward
+
+        if (
+            self.frame_count == 1
+            or self.frame_count % 5 == 0
+        ):
 
             try:
 
-                analysis_img = img.copy()
-
-                if self.enhance_lighting:
-
-                    analysis_img = self.improve_lighting(
-                        analysis_img
-                    )
-
                 results = DeepFace.analyze(
-                    img_path=analysis_img,
+                    img_path=img,
                     actions=["emotion"],
-                    detector_backend=self.detector,
+                    detector_backend="opencv",
                     enforce_detection=True,
                     align=True,
                     silent=True
                 )
 
-                # Select the largest detected face
-                result = max(
-                    results,
-                    key=lambda r:
-                    r["region"]["w"] *
-                    r["region"]["h"]
-                )
-
-                self.region = result["region"]
-
-                raw_scores = result["emotion"]
-
-                self.history.append(raw_scores)
-
-                # Smooth recent predictions
-                self.scores = {
-                    emotion: float(
-                        np.mean([
-                            item.get(emotion, 0)
-                            for item in self.history
-                        ])
-                    )
-                    for emotion in EMOTIONS
-                }
-
-                self.emotion = max(
-                    self.scores,
-                    key=self.scores.get
-                )
-
-                self.confidence = self.scores[
-                    self.emotion
-                ]
+                self.results = results
 
             except Exception:
 
-                self.region = None
-
-                self.emotion = None
-
-                self.scores = {}
-
-                self.history.clear()
+                self.results = []
 
 
         # ---------------------------------
-        # FACE BOUNDING BOX
+        # DISPLAY DETECTED EXPRESSION
         # ---------------------------------
 
-        if self.region and self.emotion:
+        for result in self.results:
 
-            x = self.region["x"]
-            y = self.region["y"]
-            w = self.region["w"]
-            h = self.region["h"]
+            emotion = result["dominant_emotion"]
+
+            region = result["region"]
+
+            x = region["x"]
+            y = region["y"]
+            w = region["w"]
+            h = region["h"]
 
             color = COLORS.get(
-                self.emotion,
+                emotion,
                 (0, 255, 0)
             )
+
+            # Face bounding box
 
             cv2.rectangle(
                 img,
@@ -277,78 +178,25 @@ class EmotionProcessor:
                 2
             )
 
-            label = (
-                f"{self.emotion.capitalize()} "
-                f"({self.confidence:.1f}%)"
-            )
+            # Display expression without percentage
+
+            label = emotion.capitalize()
 
             cv2.putText(
                 img,
                 label,
-                (x, max(25, y - 10)),
+                (x, max(30, y - 12)),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.65,
+                0.85,
                 color,
-                2
+                2,
+                cv2.LINE_AA
             )
 
 
-            # ---------------------------------
-            # EMOTION CONFIDENCE PANEL
-            # ---------------------------------
+        # No face detected
 
-            panel_width = 180
-
-            panel_height = 190
-
-            overlay = img.copy()
-
-            cv2.rectangle(
-                overlay,
-                (5, 5),
-                (panel_width, panel_height),
-                (0, 0, 0),
-                -1
-            )
-
-            img = cv2.addWeighted(
-                overlay,
-                0.65,
-                img,
-                0.35,
-                0
-            )
-
-            cv2.putText(
-                img,
-                "Expression Scores",
-                (12, 23),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (255, 255, 255),
-                1
-            )
-
-            for i, emotion in enumerate(EMOTIONS):
-
-                score = self.scores.get(
-                    emotion,
-                    0
-                )
-
-                y_pos = 44 + i * 21
-
-                cv2.putText(
-                    img,
-                    f"{emotion.capitalize()}: {score:.1f}%",
-                    (12, y_pos),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.40,
-                    COLORS[emotion],
-                    1
-                )
-
-        else:
+        if not self.results:
 
             cv2.putText(
                 img,
@@ -373,12 +221,12 @@ class EmotionProcessor:
 st.header("🎥 Live Emotion Detection")
 
 st.info(
-    "Click START and allow camera access. "
-    "Keep your face visible in good lighting."
+    "Click START and allow camera access "
+    "to begin expression recognition."
 )
 
 webrtc_streamer(
-    key=f"emotion-detection-{detector}-{enhance_lighting}",
+    key="emotion-detection",
     mode=WebRtcMode.SENDRECV,
     video_processor_factory=EmotionProcessor,
     media_stream_constraints={
@@ -405,7 +253,7 @@ st.divider()
 
 
 # ---------------------------------
-# SUPPORTED EMOTIONS
+# SUPPORTED EXPRESSIONS
 # ---------------------------------
 
 st.header("🧠 Supported Expressions")
@@ -425,25 +273,28 @@ st.divider()
 
 
 # ---------------------------------
-# ABOUT
+# ABOUT THE PROJECT
 # ---------------------------------
 
 st.header("📌 About the Project")
 
 st.write(
-    "An AI-powered real-time facial expression "
-    "recognition system developed using Python, "
-    "OpenCV, DeepFace and Streamlit."
+    "Real-Time Emotion Detection is an AI-powered "
+    "facial expression recognition application "
+    "developed using Python, OpenCV, DeepFace "
+    "and Streamlit."
 )
 
 st.warning(
-    "Predictions represent model classifications "
-    "of visible facial expressions, not a person's "
-    "actual emotional state. Confidence scores "
-    "are not guaranteed measures of accuracy."
+    "Facial expression predictions may not reflect "
+    "a person's actual emotional state. This "
+    "application is intended for educational purposes."
 )
 
+st.divider()
+
 st.caption(
-    "Developed by Meghana | Python • OpenCV • "
-    "DeepFace • Streamlit"
+    "Developed by Meghana | Artificial Intelligence "
+    "• Deep Learning • Computer Vision"
 )
+
