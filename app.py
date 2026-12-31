@@ -1,12 +1,15 @@
 import cv2
 import av
 import numpy as np
-import onnxruntime as ort
 import streamlit as st
+import mediapipe as mp
+import onnxruntime as ort
 
 from pathlib import Path
 from urllib.request import urlretrieve
 from streamlit_webrtc import webrtc_streamer, WebRtcMode
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
 
 
 # PAGE CONFIGURATION
@@ -33,8 +36,7 @@ video {
 st.title("😊 Real-Time Emotion Detection")
 
 st.write(
-    "Detect facial expressions in real time "
-    "using artificial intelligence and computer vision."
+    "AI-powered real-time facial expression recognition."
 )
 
 
@@ -43,19 +45,20 @@ st.write(
 MODEL_DIR = Path(__file__).resolve().parent / "models"
 MODEL_DIR.mkdir(exist_ok=True)
 
-EMOTION_PATH = MODEL_DIR / "emotion-ferplus-8.onnx"
-FACE_PATH = MODEL_DIR / "face_detection_yunet.onnx"
+FER_PATH = MODEL_DIR / "emotion-ferplus-8.onnx"
 
-EMOTION_URL = (
+LANDMARK_PATH = MODEL_DIR / "face_landmarker.task"
+
+FER_URL = (
     "https://huggingface.co/onnxmodelzoo/"
     "emotion-ferplus-8/resolve/main/"
     "emotion-ferplus-8.onnx"
 )
 
-FACE_URL = (
-    "https://github.com/opencv/opencv_zoo/raw/main/"
-    "models/face_detection_yunet/"
-    "face_detection_yunet_2023mar.onnx"
+LANDMARK_URL = (
+    "https://storage.googleapis.com/mediapipe-models/"
+    "face_landmarker/face_landmarker/float16/1/"
+    "face_landmarker.task"
 )
 
 EMOTIONS = [
@@ -72,12 +75,11 @@ EMOTIONS = [
 COLORS = {
     "Neutral": (200, 200, 200),
     "Happy": (0, 255, 0),
-    "Surprise": (0, 255, 255),
     "Sad": (255, 100, 0),
     "Angry": (0, 0, 255),
-    "Disgust": (0, 150, 100),
+    "Surprise": (0, 255, 255),
     "Fear": (180, 0, 180),
-    "Contempt": (255, 100, 255)
+    "Disgust": (0, 150, 100)
 }
 
 
@@ -97,8 +99,12 @@ def download_model(url, path):
 @st.cache_resource
 def load_models():
 
-    download_model(EMOTION_URL, EMOTION_PATH)
-    download_model(FACE_URL, FACE_PATH)
+    download_model(FER_URL, FER_PATH)
+
+    download_model(
+        LANDMARK_URL,
+        LANDMARK_PATH
+    )
 
     options = ort.SessionOptions()
 
@@ -106,7 +112,7 @@ def load_models():
     options.inter_op_num_threads = 1
 
     model = ort.InferenceSession(
-        str(EMOTION_PATH),
+        str(FER_PATH),
         sess_options=options,
         providers=["CPUExecutionProvider"]
     )
@@ -116,11 +122,12 @@ def load_models():
 
 try:
 
-    emotion_model = load_models()
+    fer_model = load_models()
 
 except Exception as e:
 
-    st.error(f"Unable to load models: {e}")
+    st.error(f"Model loading failed: {e}")
+
     st.stop()
 
 
@@ -130,112 +137,243 @@ class EmotionProcessor:
 
     def __init__(self):
 
-        self.model = emotion_model
+        self.model = fer_model
 
         self.input_name = (
             self.model.get_inputs()[0].name
         )
 
-        self.detector = cv2.FaceDetectorYN.create(
-            str(FACE_PATH),
-            "",
-            (320, 320),
-            0.75,
-            0.3,
-            5000
+        options = vision.FaceLandmarkerOptions(
+            base_options=python.BaseOptions(
+                model_asset_path=str(LANDMARK_PATH)
+            ),
+            running_mode=vision.RunningMode.IMAGE,
+            output_face_blendshapes=True,
+            num_faces=1,
+            min_face_detection_confidence=0.5,
+            min_face_presence_confidence=0.5
+        )
+
+        self.landmarker = (
+            vision.FaceLandmarker.create_from_options(
+                options
+            )
         )
 
 
-    # FACE ALIGNMENT
+    # FER+ PREDICTION
 
-    def align_face(self, frame, face):
-
-        x, y, w, h = face[:4]
-
-        eye1 = np.array(face[4:6])
-        eye2 = np.array(face[6:8])
-
-        if eye1[0] > eye2[0]:
-
-            eye1, eye2 = eye2, eye1
-
-        dx = eye2[0] - eye1[0]
-        dy = eye2[1] - eye1[1]
-
-        angle = np.degrees(np.arctan2(dy, dx))
-
-        center = (
-            float(x + w / 2),
-            float(y + h / 2)
-        )
-
-        matrix = cv2.getRotationMatrix2D(
-            center,
-            float(angle),
-            1.0
-        )
-
-        aligned = cv2.warpAffine(
-            frame,
-            matrix,
-            (frame.shape[1], frame.shape[0]),
-            borderMode=cv2.BORDER_REPLICATE
-        )
-
-        # Include forehead, cheeks and chin
-
-        size = int(max(w, h) * 1.25)
-
-        cx = int(x + w / 2)
-        cy = int(y + h / 2 - h * 0.05)
-
-        x1 = max(0, cx - size // 2)
-        y1 = max(0, cy - size // 2)
-
-        x2 = min(
-            frame.shape[1],
-            cx + size // 2
-        )
-
-        y2 = min(
-            frame.shape[0],
-            cy + size // 2
-        )
-
-        return aligned[y1:y2, x1:x2]
-
-
-    # EXPRESSION PREDICTION
-
-    def predict_emotion(self, face):
+    def predict_fer(self, face):
 
         gray = cv2.cvtColor(
             face,
             cv2.COLOR_BGR2GRAY
         )
 
-        gray = cv2.resize(
-            gray,
-            (64, 64),
-            interpolation=cv2.INTER_AREA
-        )
+        gray = cv2.resize(gray, (64, 64))
 
-        input_data = gray.astype(np.float32)
+        data = gray.astype(np.float32)
 
-        input_data = input_data.reshape(
-            1, 1, 64, 64
-        )
+        data = data.reshape(1, 1, 64, 64)
 
         output = self.model.run(
             None,
-            {self.input_name: input_data}
+            {self.input_name: data}
         )[0]
 
-        scores = np.asarray(output).reshape(-1)
+        scores = np.asarray(output).reshape(-1).copy()
 
-        emotion_index = int(np.argmax(scores))
+        # Exclude Contempt from predictions
 
-        return EMOTIONS[emotion_index]
+        scores[7] = -np.inf
+
+        return EMOTIONS[int(np.argmax(scores))]
+
+
+    # FACIAL EXPRESSION RULES
+
+    def detect_expression(self, blendshapes, prediction):
+
+        values = {
+            item.category_name: item.score
+            for item in blendshapes
+        }
+
+        def get(name):
+
+            return values.get(name, 0.0)
+
+        def average(left, right):
+
+            return (get(left) + get(right)) / 2
+
+
+        # MOUTH FEATURES
+
+        smile = average(
+            "mouthSmileLeft",
+            "mouthSmileRight"
+        )
+
+        frown = average(
+            "mouthFrownLeft",
+            "mouthFrownRight"
+        )
+
+        mouth_stretch = average(
+            "mouthStretchLeft",
+            "mouthStretchRight"
+        )
+
+        mouth_press = average(
+            "mouthPressLeft",
+            "mouthPressRight"
+        )
+
+        mouth_roll = get("mouthRollLower")
+
+        jaw_open = get("jawOpen")
+
+
+        # EYE FEATURES
+
+        eye_wide = average(
+            "eyeWideLeft",
+            "eyeWideRight"
+        )
+
+        eye_squint = average(
+            "eyeSquintLeft",
+            "eyeSquintRight"
+        )
+
+
+        # EYEBROW FEATURES
+
+        brow_down = average(
+            "browDownLeft",
+            "browDownRight"
+        )
+
+        brow_inner = get("browInnerUp")
+
+        brow_outer = average(
+            "browOuterUpLeft",
+            "browOuterUpRight"
+        )
+
+
+        # NOSE AND UPPER LIP
+
+        nose_sneer = max(
+            get("noseSneerLeft"),
+            get("noseSneerRight")
+        )
+
+        upper_lip = average(
+            "mouthUpperUpLeft",
+            "mouthUpperUpRight"
+        )
+
+
+        # DISGUST
+
+        if (
+            nose_sneer > 0.25
+            and upper_lip > 0.18
+            and smile < 0.35
+        ):
+
+            return "Disgust"
+
+
+        # FEAR
+
+        if (
+            eye_wide > 0.25
+            and mouth_stretch > 0.20
+            and brow_inner > 0.18
+            and smile < 0.30
+        ):
+
+            return "Fear"
+
+
+        # SAD
+        # Downward mouth corners or inward lips
+        # combined with raised inner eyebrows.
+
+        if (
+            smile < 0.25
+            and (
+                frown > 0.22
+                or mouth_roll > 0.25
+                or mouth_press > 0.35
+            )
+            and brow_inner > 0.18
+        ):
+
+            return "Sad"
+
+
+        # SURPRISE
+
+        if (
+            jaw_open > 0.35
+            and (
+                brow_outer > 0.25
+                or eye_wide > 0.25
+            )
+            and mouth_stretch < 0.25
+        ):
+
+            return "Surprise"
+
+
+        # ANGRY
+
+        if (
+            brow_down > 0.30
+            and smile < 0.20
+            and (
+                mouth_press > 0.20
+                or eye_squint > 0.20
+            )
+        ):
+
+            return "Angry"
+
+
+        # HAPPY
+
+        if smile > 0.45:
+
+            return "Happy"
+
+
+        # SECONDARY DISGUST CHECK
+
+        if (
+            nose_sneer > 0.35
+            and smile < 0.25
+        ):
+
+            return "Disgust"
+
+
+        # SECONDARY SAD CHECK
+
+        if (
+            frown > 0.35
+            and smile < 0.20
+        ):
+
+            return "Sad"
+
+
+        # USE FER+ WHEN RULES DO NOT MATCH
+
+        return prediction
 
 
     # PROCESS WEBCAM FRAMES
@@ -261,52 +399,83 @@ class EmotionProcessor:
 
         height, width = image.shape[:2]
 
-        self.detector.setInputSize(
-            (width, height)
+        rgb = cv2.cvtColor(
+            image,
+            cv2.COLOR_BGR2RGB
         )
 
-        _, faces = self.detector.detect(image)
+        mp_image = mp.Image(
+            image_format=mp.ImageFormat.SRGB,
+            data=np.ascontiguousarray(rgb)
+        )
 
-        if faces is not None:
+        result = self.landmarker.detect(mp_image)
 
-            # Process the largest detected face
 
-            face = max(
-                faces,
-                key=lambda f: f[2] * f[3]
-            )
+        if result.face_landmarks:
 
-            x, y, w, h = map(int, face[:4])
+            landmarks = result.face_landmarks[0]
 
-            cropped_face = self.align_face(
-                image,
-                face
-            )
+            xs = [
+                point.x * width
+                for point in landmarks
+            ]
 
-            if cropped_face.size > 0:
+            ys = [
+                point.y * height
+                for point in landmarks
+            ]
 
-                emotion = self.predict_emotion(
-                    cropped_face
+            x1 = int(min(xs))
+            y1 = int(min(ys))
+
+            x2 = int(max(xs))
+            y2 = int(max(ys))
+
+            padding_x = int((x2 - x1) * 0.15)
+            padding_y = int((y2 - y1) * 0.20)
+
+            x1 = max(0, x1 - padding_x)
+            y1 = max(0, y1 - padding_y)
+
+            x2 = min(width, x2 + padding_x)
+            y2 = min(height, y2 + padding_y)
+
+            face = image[y1:y2, x1:x2]
+
+
+            if face.size > 0:
+
+                prediction = self.predict_fer(face)
+
+                emotion = prediction
+
+                if result.face_blendshapes:
+
+                    emotion = self.detect_expression(
+                        result.face_blendshapes[0],
+                        prediction
+                    )
+
+                color = COLORS.get(
+                    emotion,
+                    (255, 255, 255)
                 )
-
-                color = COLORS[emotion]
 
                 cv2.rectangle(
                     image,
-                    (x, y),
-                    (x + w, y + h),
+                    (x1, y1),
+                    (x2, y2),
                     color,
                     2
                 )
 
-                text_y = max(25, y - 12)
-
                 cv2.putText(
                     image,
                     emotion,
-                    (max(0, x), text_y),
+                    (x1, max(25, y1 - 10)),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.85,
+                    0.9,
                     color,
                     2,
                     cv2.LINE_AA
@@ -333,7 +502,7 @@ class EmotionProcessor:
 # WEBCAM
 
 webrtc_streamer(
-    key="improved-emotion-detection",
+    key="hybrid-emotion-detection",
     mode=WebRtcMode.SENDRECV,
 
     video_processor_factory=EmotionProcessor,
@@ -368,19 +537,19 @@ st.divider()
 st.subheader("Supported Expressions")
 
 st.markdown("""
-😐 Neutral · 😊 Happy · 😲 Surprise · 😢 Sad
+😐 Neutral · 😊 Happy · 😢 Sad · 😠 Angry
 
-😠 Angry · 🤢 Disgust · 😨 Fear · 😒 Contempt
+😲 Surprise · 😨 Fear · 🤢 Disgust
 """)
 
 st.divider()
 
 st.caption(
-    "Powered by Python, OpenCV, YuNet, "
+    "Powered by Python, MediaPipe, OpenCV, "
     "ONNX Runtime and Streamlit."
 )
 
 st.caption(
-    "Predictions represent visible facial expressions, "
-    "not a person's actual emotional state."
+    "Recognizes visible facial expressions, "
+    "not actual emotional states."
 )
