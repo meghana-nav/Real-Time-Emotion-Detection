@@ -416,7 +416,9 @@ class EmotionProcessor:
         )
 
 
+        # ---------------------------------
         # DISGUST
+        # ---------------------------------
 
         if (
             nose_sneer > 0.25
@@ -427,7 +429,9 @@ class EmotionProcessor:
             return "Disgust"
 
 
+        # ---------------------------------
         # FEAR
+        # ---------------------------------
 
         if (
             eye_wide > 0.25
@@ -439,22 +443,33 @@ class EmotionProcessor:
             return "Fear"
 
 
-        # SAD
+        # ---------------------------------
+        # SAD - IMPROVED DETECTION
+        # ---------------------------------
 
         if (
-            smile < 0.25
+            smile < 0.30
+            and jaw_open < 0.30
             and (
-                frown > 0.22
+                frown > 0.12
                 or mouth_roll > 0.25
-                or mouth_press > 0.35
+                or (
+                    mouth_roll > 0.15
+                    and mouth_press > 0.12
+                )
+                or (
+                    brow_inner > 0.15
+                    and frown > 0.07
+                )
             )
-            and brow_inner > 0.18
         ):
 
             return "Sad"
 
 
+        # ---------------------------------
         # SURPRISE
+        # ---------------------------------
 
         if (
             jaw_open > 0.35
@@ -468,7 +483,9 @@ class EmotionProcessor:
             return "Surprise"
 
 
+        # ---------------------------------
         # ANGRY
+        # ---------------------------------
 
         if (
             brow_down > 0.30
@@ -482,7 +499,9 @@ class EmotionProcessor:
             return "Angry"
 
 
+        # ---------------------------------
         # HAPPY
+        # ---------------------------------
 
         if smile > 0.45:
 
@@ -502,8 +521,12 @@ class EmotionProcessor:
         # SECONDARY SAD CHECK
 
         if (
-            frown > 0.35
-            and smile < 0.20
+            smile < 0.20
+            and jaw_open < 0.25
+            and (
+                frown > 0.18
+                or mouth_roll > 0.30
+            )
         ):
 
             return "Sad"
